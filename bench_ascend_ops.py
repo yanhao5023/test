@@ -92,6 +92,7 @@ class BenchResult:
     mean_us: Optional[float] = None
     p90_us: Optional[float] = None
     kernels: str = ""
+    aclnn_apis: str = ""
     prof_dir: str = ""
     error: str = ""
 
@@ -322,17 +323,15 @@ def make_linear_builder(M: int, N: int, K: int, dtype_str: str):
 
         if dtype_str == "W8A8":
             x = torch.randn((M, K), dtype=torch.bfloat16, device=device)
+            qx, x_scale = torch_npu.npu_dynamic_quant(x)
             w = torch.randint(-127, 127, (K, N), dtype=torch.int8, device=device)
             w_scale = torch.randn((N,), dtype=torch.float32, device=device).abs() * 0.01 + 1e-4
 
-            def run():
-                qx, x_scale = torch_npu.npu_dynamic_quant(x)
-                return torch_npu.npu_quant_matmul(
-                    qx, w, w_scale,
-                    pertoken_scale=x_scale,
-                    output_dtype=torch.bfloat16,
-                )
-            return run
+            return lambda: torch_npu.npu_quant_matmul(
+                qx, w, w_scale,
+                pertoken_scale=x_scale,
+                output_dtype=torch.bfloat16,
+            )
 
         if dtype_str == "MXFP8":
             fp8_dt = getattr(torch, "float8_e4m3fn", None)
@@ -341,79 +340,78 @@ def make_linear_builder(M: int, N: int, K: int, dtype_str: str):
             scale_dt = _require_attr(torch_npu, "float8_e8m0fnu")
             group_size = 32
             x = torch.randn((M, K), dtype=torch.bfloat16, device=device)
-            w = torch.randn((K, N), dtype=torch.bfloat16, device=device).to(fp8_dt)
-            w_scale = torch.randint(120, 135, (_cdiv(K, group_size), N), dtype=torch.uint8, device=device)
+            qx, x_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=fp8_dt)
+            w_bf16 = torch.randn((N, K), dtype=torch.bfloat16, device=device)
+            qw, w_scale = torch_npu.npu_dynamic_mx_quant(w_bf16, dst_type=fp8_dt)
+            qw_t, ws_t = qw.transpose(0, 1), w_scale.transpose(0, 1)
 
-            def run():
-                qx, x_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=fp8_dt)
-                return torch_npu.npu_quant_matmul(
-                    qx, w, w_scale,
-                    scale_dtype=scale_dt,
-                    pertoken_scale=x_scale,
-                    pertoken_scale_dtype=scale_dt,
-                    output_dtype=torch.bfloat16,
-                    group_sizes=[1, 1, group_size],
-                )
-            return run
+            return lambda: torch_npu.npu_quant_matmul(
+                qx, qw_t, ws_t,
+                scale_dtype=scale_dt,
+                pertoken_scale=x_scale,
+                pertoken_scale_dtype=scale_dt,
+                output_dtype=torch.bfloat16,
+                group_sizes=[1, 1, group_size],
+            )
 
         if dtype_str == "W4A8":
-            # vllm-ascend w4a8.py: INT 路径走单组 npu_grouped_matmul
+            # Ascend 950 (A5) S8S4 npu_grouped_matmul: int4pack + per-group 256 int64 scale + f32 bias
             x = torch.randn((M, K), dtype=torch.bfloat16, device=device)
-            w_int4_packed = torch.randint(-127, 127, (1, K, N // 2), dtype=torch.int8, device=device)
-            w_scale = torch.randn((1, N), dtype=torch.float32, device=device).abs() * 0.01 + 1e-4
+            qx, x_scale = torch_npu.npu_dynamic_quant(x)
+            w_i32 = torch.randint(-8, 7, (K, N), dtype=torch.int32, device=device)
+            w_int4_packed = torch_npu.npu_convert_weight_to_int4pack(w_i32).unsqueeze(0)
+            ws_f32 = torch.randn((K // 256, N), dtype=torch.float32, device=device).abs() * 0.01 + 1e-4
+            w_scale = torch_npu.npu_trans_quant_param(ws_f32.reshape(-1)).reshape(1, K // 256, N)
+            w_bias = torch.zeros((1, N), dtype=torch.float32, device=device)
             group_list = torch.tensor([M], dtype=torch.int64, device=device)
 
-            def run():
-                qx, x_scale = torch_npu.npu_dynamic_quant(x)
-                return torch_npu.npu_grouped_matmul(
-                    x=[qx],
-                    weight=[w_int4_packed],
-                    scale=[w_scale],
-                    per_token_scale=[x_scale],
-                    split_item=2,
-                    group_list_type=1,
-                    group_type=0,
-                    group_list=group_list,
-                    output_dtype=torch.bfloat16,
-                )
-            return run
+            return lambda: torch_npu.npu_grouped_matmul(
+                x=[qx],
+                weight=[w_int4_packed],
+                bias=[w_bias],
+                scale=[w_scale],
+                per_token_scale=[x_scale],
+                split_item=2,
+                group_list_type=1,
+                group_type=0,
+                group_list=group_list,
+                output_dtype=torch.bfloat16,
+            )
 
         if dtype_str == "MXFP4":
             fp4_dt = _require_attr(torch_npu, "float4_e2m1fn_x2")
             scale_dt = _require_attr(torch_npu, "float8_e8m0fnu")
             group_size = 32
             x = torch.randn((M, K), dtype=torch.bfloat16, device=device)
-            w = torch.randint(0, 255, (K // 2, N), dtype=torch.uint8, device=device)
-            w_scale = torch.randint(120, 135, (_cdiv(K, group_size), N), dtype=torch.uint8, device=device)
+            qx, x_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=fp4_dt, round_mode="round")
+            w_bf16 = torch.randn((N, K), dtype=torch.bfloat16, device=device)
+            qw, w_scale = torch_npu.npu_dynamic_mx_quant(w_bf16, dst_type=fp4_dt, round_mode="round")
+            qw_t, ws_t = qw.transpose(0, 1), w_scale.transpose(0, 1)
 
-            def run():
-                qx, x_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=fp4_dt, round_mode="round")
-                return torch_npu.npu_quant_matmul(
-                    qx, w, w_scale,
-                    scale_dtype=scale_dt,
-                    pertoken_scale=x_scale,
-                    pertoken_scale_dtype=scale_dt,
-                    output_dtype=torch.bfloat16,
-                    x1_dtype=fp4_dt,
-                    x2_dtype=fp4_dt,
-                    group_sizes=[1, 1, group_size],
-                )
-            return run
+            return lambda: torch_npu.npu_quant_matmul(
+                qx, qw_t, ws_t,
+                scale_dtype=scale_dt,
+                pertoken_scale=x_scale,
+                pertoken_scale_dtype=scale_dt,
+                output_dtype=torch.bfloat16,
+                x1_dtype=fp4_dt,
+                x2_dtype=fp4_dt,
+                group_sizes=[1, 1, group_size],
+            )
 
         if dtype_str == "W4A4":
-            quint4 = _require_attr(torch_npu, "quint4x2")
+            quint4 = getattr(torch, "quint4x2", None) or _require_attr(torch_npu, "quint4x2")
             x = torch.randn((M, K), dtype=torch.bfloat16, device=device)
-            w = torch.randint(-127, 127, (K, N // 2), dtype=torch.int8, device=device)
+            qx, x_scale = torch_npu.npu_dynamic_quant(x, dst_type=quint4)
+            w_i32 = torch.randint(-8, 7, (K, N), dtype=torch.int32, device=device)
+            w_pack = torch_npu.npu_convert_weight_to_int4pack(w_i32)
             w_scale = torch.randn((N,), dtype=torch.float32, device=device).abs() * 0.01 + 1e-4
 
-            def run():
-                qx, x_scale = torch_npu.npu_dynamic_quant(x, dst_type=quint4)
-                return torch_npu.npu_quant_matmul(
-                    qx, w, w_scale,
-                    pertoken_scale=x_scale,
-                    output_dtype=torch.bfloat16,
-                )
-            return run
+            return lambda: torch_npu.npu_quant_matmul(
+                qx, w_pack, w_scale,
+                pertoken_scale=x_scale,
+                output_dtype=torch.bfloat16,
+            )
 
         raise ValueError(f"Unknown dtype: {dtype_str}")
 
@@ -432,17 +430,15 @@ def make_moe_gmm_builder(M: int, N: int, K: int, E: int, dtype_str: str):
             )
         if dtype_str == "W8A8":
             x = torch.randn((M, K), dtype=torch.bfloat16, device=device)
+            qx, x_scale = torch_npu.npu_dynamic_quant(x)
             w = torch.randint(-127, 127, (E, K, N), dtype=torch.int8, device=device)
             w_scale = torch.randn((E, N), dtype=torch.float32, device=device).abs() * 0.01 + 1e-4
 
-            def run():
-                qx, x_scale = torch_npu.npu_dynamic_quant(x)
-                return torch_npu.npu_grouped_matmul(
-                    x=[qx], weight=[w], scale=[w_scale], per_token_scale=[x_scale],
-                    split_item=2, group_list_type=1, group_type=0, group_list=group_list,
-                    output_dtype=torch.bfloat16,
-                )
-            return run
+            return lambda: torch_npu.npu_grouped_matmul(
+                x=[qx], weight=[w], scale=[w_scale], per_token_scale=[x_scale],
+                split_item=2, group_list_type=1, group_type=0, group_list=group_list,
+                output_dtype=torch.bfloat16,
+            )
         raise NotImplementedError(f"MoE GroupedMatmul {dtype_str} requires weight NZ/MX packing")
     return build
 
@@ -461,7 +457,7 @@ def make_fia_builder(S_q: int, S_kv: int, H_q: int, H_kv: int, D_qk: int, D_v: i
         scale = 1.0 / math.sqrt(D_qk)
 
         if use_sink:
-            sink = torch.randn((H_q,), dtype=torch.float32, device=device)
+            sink = torch.randn((H_q,), dtype=dt, device=device)
             fn = _require_attr(torch_npu, "npu_fused_infer_attention_score_v2")
             return lambda: fn(
                 q, k, v, num_query_heads=H_q, num_key_value_heads=H_kv,
@@ -476,6 +472,7 @@ def make_fia_builder(S_q: int, S_kv: int, H_q: int, H_kv: int, D_qk: int, D_v: i
             kwargs["sparse_mode"] = 4
             kwargs["pre_tokens"] = sliding_window
             kwargs["next_tokens"] = 0
+            kwargs["atten_mask"] = torch.triu(torch.ones((2048, 2048), dtype=torch.bool, device=device), diagonal=1)
         return lambda: torch_npu.npu_fused_infer_attention_score(q, k, v, **kwargs)
     return build
 
@@ -506,13 +503,24 @@ def make_lightning_indexer_builder(S: int, H: int, D: int, topk: int, dtype_str:
 def make_dsa_sparse_builder(S: int, H_q: int, D: int, topk: int, dtype_str: str):
     def build(device: torch.device):
         dt = _float_dtype(dtype_str)
-        c_ascend = getattr(torch.ops, "_C_ascend", None)
-        fn = _require_attr(c_ascend, "npu_sparse_flash_attention")
-        q = torch.randn((S, H_q, D), dtype=dt, device=device)
-        k = torch.randn((S, 1, D), dtype=dt, device=device)
-        v = torch.randn((S, 1, D), dtype=dt, device=device)
-        indices = torch.randint(0, S, (S, 1, topk), dtype=torch.int32, device=device)
-        return lambda: fn(q, k, v, indices, scale_value=1.0 / math.sqrt(D), sparse_block_size=1)
+        fn = getattr(torch_npu, "npu_sparse_flash_attention", None)
+        if fn is None:
+            c_ascend = getattr(torch.ops, "_C_ascend", None)
+            fn = _require_attr(c_ascend, "npu_sparse_flash_attention")
+        # Align with vllm_ascend/device/device_op.py: SFA accepts query groups 1..64 or 128
+        # (e.g. Kimi H_q=96 zero-padded to 128) and absorbed MLA latent dim D=512 + rope=64.
+        eff_hq = 128 if 64 < H_q < 128 else H_q
+        q = torch.randn((1, S, eff_hq, D), dtype=dt, device=device)
+        k = torch.randn((1, S, 1, D), dtype=dt, device=device)
+        v = torch.randn((1, S, 1, D), dtype=dt, device=device)
+        q_rope = torch.randn((1, S, eff_hq, 64), dtype=dt, device=device)
+        k_rope = torch.randn((1, S, 1, 64), dtype=dt, device=device)
+        indices = torch.randint(0, S, (1, S, 1, topk), dtype=torch.int32, device=device)
+        return lambda: fn(
+            q, k, v, indices, scale_value=1.0 / math.sqrt(D + 64),
+            query_rope=q_rope, key_rope=k_rope, sparse_block_size=1,
+            layout_query="BSND", layout_kv="BSND", sparse_mode=3, attention_mode=2,
+        )
     return build
 
 
@@ -526,20 +534,24 @@ def make_kda_builder(S: int, H: int, D: int, dtype_str: str):
         v = torch.randn((1, S, H, D), dtype=dt, device=device)
         g = torch.randn((1, S, H, D), dtype=torch.float32, device=device)
         beta = torch.sigmoid(torch.randn((1, S, H), dtype=dt, device=device))
-        return lambda: fn(q, k, v, g, beta)
+        scale = 1.0 / math.sqrt(D)
+        return lambda: fn(q, k, v, g, beta, scale)
     return build
 
 
 def make_gated_deltanet_builder(S: int, H: int, D: int, dtype_str: str):
     def build(device: torch.device):
         dt = _float_dtype(dtype_str)
-        fn = _require_attr(torch_npu, "npu_chunk_gated_delta_rule")
+        # Align with vllm_ascend/attention/gdn.py A5 fused path: fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd
+        mod = _import_optional("fla_npu.ops.ascendc")
+        fn = _require_attr(mod, "chunk_gated_delta_rule_fwd")
         q = torch.randn((1, S, H, D), dtype=dt, device=device)
         k = torch.randn((1, S, H, D), dtype=dt, device=device)
         v = torch.randn((1, S, H, D), dtype=dt, device=device)
-        g = torch.randn((1, S, H), dtype=dt, device=device)
+        g = torch.full((1, S, H), -0.1, dtype=torch.float32, device=device)
         beta = torch.sigmoid(torch.randn((1, S, H), dtype=dt, device=device))
-        return lambda: fn(q, k, v, g, beta)
+        scale = 1.0 / math.sqrt(D)
+        return lambda: fn(q, k, v, g, beta, scale=scale, layout="BSND")
     return build
 
 
@@ -547,73 +559,87 @@ def make_gated_deltanet_builder(S: int, H: int, D: int, dtype_str: str):
 # 3. Vector / Quant / Memory / Conv / MoE Routing
 # ==============================================================================
 
-def make_vector_builder(op_kind: str, dtype_str: str):
+def _factor_even_hw(n: int) -> Tuple[int, int]:
+    """将像素/patch 总数 n 分解为 (h, w)，尽量接近正方形且均为偶数。"""
+    h = int(math.isqrt(n))
+    while h > 1:
+        if n % h == 0 and h % 2 == 0 and (n // h) % 2 == 0:
+            return h, n // h
+        h -= 1
+    return 2, max(2, n // 2)
+
+
+def make_vector_builder(op_kind: str, dtype_str: str, size: int = 128):
     def build(device: torch.device):
         dt = _float_dtype(dtype_str)
+        M = size
         if op_kind == "add_rms_norm":
-            x = torch.randn((128, 5120), dtype=dt, device=device)
-            res = torch.randn((128, 5120), dtype=dt, device=device)
+            x = torch.randn((M, 5120), dtype=dt, device=device)
+            res = torch.randn((M, 5120), dtype=dt, device=device)
             gamma = torch.ones((5120,), dtype=dt, device=device)
             return lambda: torch_npu.npu_add_rms_norm(x, res, gamma, 1e-6)
         if op_kind == "residual_add":
-            a = torch.randn((128, 5120), dtype=dt, device=device)
-            b = torch.randn((128, 5120), dtype=dt, device=device)
+            a = torch.randn((M, 5120), dtype=dt, device=device)
+            b = torch.randn((M, 5120), dtype=dt, device=device)
             return lambda: torch.add(a, b)
         if op_kind == "rms_norm":
-            x = torch.randn((128, 5120), dtype=dt, device=device)
+            x = torch.randn((M, 5120), dtype=dt, device=device)
             g = torch.ones((5120,), dtype=dt, device=device)
             return lambda: torch_npu.npu_rms_norm(x, g, 1e-6)
         if op_kind == "qk_norm":
-            x = torch.randn((128, 8192), dtype=dt, device=device)
+            x = torch.randn((M, 8192), dtype=dt, device=device)
             g = torch.ones((8192,), dtype=dt, device=device)
             return lambda: torch_npu.npu_rms_norm(x, g, 1e-6)
         if op_kind == "layer_norm":
-            x = torch.randn((128, 5120), dtype=dt, device=device)
+            x = torch.randn((M, 5120), dtype=dt, device=device)
             w = torch.ones((5120,), dtype=dt, device=device)
             b = torch.zeros((5120,), dtype=dt, device=device)
             return lambda: F.layer_norm(x, (5120,), w, b, 1e-5)
         if op_kind == "swiglu":
-            x = torch.randn((128, 27648), dtype=dt, device=device)
+            x = torch.randn((M, 27648), dtype=dt, device=device)
             return lambda: torch_npu.npu_swiglu(x, dim=-1)
         if op_kind == "geglu":
-            x = torch.randn((128, 27648), dtype=dt, device=device)
+            x = torch.randn((M, 27648), dtype=dt, device=device)
             return lambda: torch_npu.npu_geglu(x, dim=-1)
         if op_kind == "gelu":
-            x = torch.randn((128, 13824), dtype=dt, device=device)
+            x = torch.randn((M, 13824), dtype=dt, device=device)
             return lambda: F.gelu(x)
         if op_kind == "rope":
-            q = torch.randn((128, 40, 128), dtype=dt, device=device)
-            k = torch.randn((128, 8, 128), dtype=dt, device=device)
-            cos = torch.randn((128, 128), dtype=dt, device=device)
-            sin = torch.randn((128, 128), dtype=dt, device=device)
-            pos = torch.arange(128, dtype=torch.int64, device=device)
-            return lambda: torch_npu.npu_mrope(pos, q, k, cos, sin)
+            q = torch.randn((M, 40 * 128), dtype=dt, device=device)
+            k = torch.randn((M, 8 * 128), dtype=dt, device=device)
+            cos_sin_cache = torch.randn((M, 128), dtype=dt, device=device)
+            pos = torch.arange(M, dtype=torch.int64, device=device).unsqueeze(0).expand(3, M).contiguous()
+            return lambda: torch_npu.npu_mrope(pos, q, k, cos_sin_cache, 128, mrope_section=[16, 24, 24])
         if op_kind == "partial_rope":
-            x = torch.randn((1, 128, 1, 64), dtype=dt, device=device)
-            cos = torch.randn((1, 128, 1, 64), dtype=dt, device=device)
-            sin = torch.randn((1, 128, 1, 64), dtype=dt, device=device)
+            x = torch.randn((1, M, 1, 64), dtype=dt, device=device)
+            cos = torch.randn((1, M, 1, 64), dtype=dt, device=device)
+            sin = torch.randn((1, M, 1, 64), dtype=dt, device=device)
             return lambda: torch_npu.npu_rotary_mul(x, cos, sin)
         if op_kind == "softmax":
-            x = torch.randn((128, 32, 4096), dtype=dt, device=device)
+            S = size
+            x = torch.randn((128, 32, S), dtype=dt, device=device)
             return lambda: F.softmax(x, dim=-1)
         if op_kind == "logit_softcap":
-            x = torch.randn((128, 129280), dtype=dt, device=device)
+            x = torch.randn((M, 129280), dtype=dt, device=device)
             return lambda: torch.mul(torch.tanh(torch.div(x, 30.0)), 30.0)
         if op_kind == "alibi":
-            mask = torch.ones((1, 32, 4096), dtype=dt, device=device)
+            S = size
+            mask = torch.ones((1, 32, S), dtype=dt, device=device)
             slopes = torch.randn((1, 32, 1), dtype=dt, device=device)
             return lambda: torch.mul(torch.sub(mask.cumsum(dim=-1), 1.0), slopes)
         if op_kind == "embedding_pooling":
-            x = torch.randn((128, 5120), dtype=dt, device=device)
-            return lambda: torch.div(x.sum(dim=0), 128.0)
+            x = torch.randn((M, 5120), dtype=dt, device=device)
+            return lambda: torch.div(x.sum(dim=0), float(M))
         if op_kind == "audio_mel":
-            wav = torch.randn((1, 480000), dtype=torch.float32, device=device)
-            win = torch.hann_window(400, device=device)
+            T_frames = size
+            wav = torch.randn((1, T_frames * 160), dtype=torch.float32, device=device)
+            win = torch.hann_window(400, dtype=torch.float32, device=device)
             fb = torch.randn((201, 80), dtype=torch.float32, device=device)
 
             def run():
-                stft = torch.stft(wav, n_fft=400, hop_length=160, window=win, return_complex=True)
-                mag = stft.abs().pow(2.0).transpose(-1, -2)
+                frames = wav.unfold(-1, 400, 160) * win
+                spec = torch.fft.rfft(frames, n=400, dim=-1)
+                mag = spec.real.pow(2.0) + spec.imag.pow(2.0)
                 mel = torch.matmul(mag, fb).clamp(min=1e-10).log10()
                 return torch.maximum(mel, mel.max() - 8.0)
             return run
@@ -621,10 +647,10 @@ def make_vector_builder(op_kind: str, dtype_str: str):
     return build
 
 
-def make_quant_builder(op_kind: str, dtype_str: str):
+def make_quant_builder(op_kind: str, dtype_str: str, M: int = 128):
     def build(device: torch.device):
         if op_kind == "act_quant":
-            x = torch.randn((128, 5120), dtype=torch.bfloat16, device=device)
+            x = torch.randn((M, 5120), dtype=torch.bfloat16, device=device)
             if dtype_str == "W8A8":
                 return lambda: torch_npu.npu_dynamic_quant(x)
             if dtype_str == "MXFP8":
@@ -633,25 +659,25 @@ def make_quant_builder(op_kind: str, dtype_str: str):
                 fp4_dt = _require_attr(torch_npu, "float4_e2m1fn_x2")
                 return lambda: torch_npu.npu_dynamic_mx_quant(x, dst_type=fp4_dt, round_mode="round")
             if dtype_str == "W4A4":
-                quint4 = _require_attr(torch_npu, "quint4x2")
+                quint4 = getattr(torch, "quint4x2", None) or _require_attr(torch_npu, "quint4x2")
                 return lambda: torch_npu.npu_dynamic_quant(x, dst_type=quint4)
             return lambda: torch_npu.npu_dynamic_quant(x)
 
         if op_kind == "anti_quant":
-            x = torch.randint(-127, 127, (128, 5120), dtype=torch.int8, device=device)
+            x = torch.randint(-127, 127, (M, 5120), dtype=torch.int8, device=device)
             scale = torch.randn((5120,), dtype=torch.bfloat16, device=device)
             return lambda: torch_npu.npu_anti_quant(x, scale, dst_dtype=torch.bfloat16)
 
         if op_kind == "kv_quant":
-            k = torch.randn((128, 1024), dtype=torch.bfloat16, device=device)
-            v = torch.randn((128, 1024), dtype=torch.bfloat16, device=device)
+            k = torch.randn((M, 1024), dtype=torch.bfloat16, device=device)
+            v = torch.randn((M, 1024), dtype=torch.bfloat16, device=device)
             if dtype_str == "MXFP8":
                 return lambda: (
                     torch_npu.npu_dynamic_mx_quant(k, dst_type=torch.float8_e4m3fn),
                     torch_npu.npu_dynamic_mx_quant(v, dst_type=torch.float8_e4m3fn),
                 )
-            scale = torch.ones((1024,), dtype=torch.float32, device=device)
-            offset = torch.zeros((1024,), dtype=torch.float32, device=device)
+            scale = torch.ones((1024,), dtype=torch.bfloat16, device=device)
+            offset = torch.zeros((1024,), dtype=torch.bfloat16, device=device)
             return lambda: (
                 torch_npu.npu_quantize(k, scale, offset, torch.qint8, -1, False),
                 torch_npu.npu_quantize(v, scale, offset, torch.qint8, -1, False),
@@ -660,73 +686,83 @@ def make_quant_builder(op_kind: str, dtype_str: str):
     return build
 
 
-def make_memory_builder(op_kind: str, dtype_str: str):
+def make_memory_builder(op_kind: str, dtype_str: str, size: int = 128):
     def build(device: torch.device):
-        dt = _float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.int8
+        M = size
         if op_kind in ("token_embedding", "learned_pos"):
-            vocab = 129280 if op_kind == "token_embedding" else 4096
+            vocab = 129280 if op_kind == "token_embedding" else max(4096, M)
             w = torch.randn((vocab, 5120), dtype=_float_dtype(dtype_str), device=device)
-            idx = torch.randint(0, vocab, (128,), dtype=torch.int64, device=device)
+            idx = torch.randint(0, vocab, (M,), dtype=torch.int64, device=device)
             return lambda: F.embedding(idx, w)
         if op_kind == "copy":
-            src = torch.randn((128, 5120), dtype=_float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.bfloat16, device=device)
+            src = torch.randn((M, 5120), dtype=_float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.bfloat16, device=device)
             if dtype_str not in ("BF16", "FP16"):
                 src = src.to(torch.int8)
             dst = torch.empty_like(src)
             return lambda: dst.copy_(src)
         if op_kind == "kv_write":
-            k = torch.randn((128, 8, 128), dtype=_float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.bfloat16, device=device)
-            v = torch.randn((128, 8, 128), dtype=k.dtype, device=device)
+            k = torch.randn((M, 8, 128), dtype=_float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.bfloat16, device=device)
+            v = torch.randn((M, 8, 128), dtype=k.dtype, device=device)
             if dtype_str not in ("BF16", "FP16"):
                 k, v = k.to(torch.int8), v.to(torch.int8)
-            k_cache = torch.empty((64, 128, 8, 128), dtype=k.dtype, device=device)
-            v_cache = torch.empty((64, 128, 8, 128), dtype=v.dtype, device=device)
-            slot = torch.arange(128, dtype=torch.int32, device=device)
-            return lambda: torch_npu.npu_scatter_pa_kv_cache(k, v, k_cache, v_cache, slot)
+            num_blocks = max(64, _cdiv(M, 128))
+            k_cache = torch.empty((num_blocks, 128, 8, 128), dtype=k.dtype, device=device)
+            v_cache = torch.empty((num_blocks, 128, 8, 128), dtype=v.dtype, device=device)
+            slot = torch.arange(M, dtype=torch.int32, device=device)
+            return lambda: torch_npu.npu_scatter_pa_kv_cache(k, v, k_cache, v_cache, slot, cache_mode="Norm")
         if op_kind == "kv_gather":
+            S = size
             cache_dt = _float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.int8
-            k_cache = torch.empty((64, 128, 8, 128), dtype=cache_dt, device=device)
-            v_cache = torch.empty((64, 128, 8, 128), dtype=cache_dt, device=device)
-            block_tbl = torch.arange(32, dtype=torch.int32, device=device).unsqueeze(0)
-            seq_lens = torch.tensor([4096], dtype=torch.int32, device=device)
+            num_blocks = _cdiv(S, 128)
+            k_cache = torch.empty((max(64, num_blocks), 128, 8, 128), dtype=cache_dt, device=device)
+            v_cache = torch.empty((max(64, num_blocks), 128, 8, 128), dtype=cache_dt, device=device)
+            block_tbl = torch.arange(num_blocks, dtype=torch.int32, device=device).unsqueeze(0)
+            seq_lens = torch.tensor([S], dtype=torch.int32, device=device)
+            k_out = torch.empty((S, 8, 128), dtype=cache_dt, device=device)
+            v_out = torch.empty((S, 8, 128), dtype=cache_dt, device=device)
             fn = _require_attr(torch_npu, "npu_gather_pa_kv_cache")
-            return lambda: fn(k_cache, v_cache, block_tbl, seq_lens)
+            return lambda: fn(k_cache, v_cache, block_tbl, seq_lens, k_out, v_out)
         if op_kind == "kv_read_paged":
+            S = size
+            num_blocks = _cdiv(S, 128)
             q = torch.randn((1, 32, 128), dtype=_float_dtype(dtype_str), device=device)
-            k_cache = torch.randn((64, 128, 8, 128), dtype=q.dtype, device=device)
-            v_cache = torch.randn((64, 128, 8, 128), dtype=q.dtype, device=device)
-            block_tbl = torch.arange(32, dtype=torch.int32, device=device).unsqueeze(0)
-            ctx_lens = torch.tensor([4096], dtype=torch.int32, device=device)
+            k_cache = torch.randn((max(64, num_blocks), 128, 8, 128), dtype=q.dtype, device=device)
+            v_cache = torch.randn((max(64, num_blocks), 128, 8, 128), dtype=q.dtype, device=device)
+            block_tbl = torch.arange(num_blocks, dtype=torch.int32, device=device).unsqueeze(0)
+            ctx_lens = torch.tensor([S], dtype=torch.int32)  # must be CPU tensor
             out = torch.empty_like(q)
             fn = _require_attr(torch_npu, "_npu_paged_attention")
             return lambda: fn(q, k_cache, v_cache, 8, 32, 1.0 / math.sqrt(128), block_tbl, ctx_lens, out)
         if op_kind == "conv1d":
-            x = torch.randn((1, 2048, 4096), dtype=_float_dtype(dtype_str), device=device)
+            S = size
+            x = torch.randn((1, 2048, S), dtype=_float_dtype(dtype_str), device=device)
             w = torch.randn((2048, 1, 4), dtype=_float_dtype(dtype_str), device=device)
             return lambda: F.conv1d(x, w, groups=2048, padding=3)
         if op_kind == "conv2d_patch":
-            x = torch.randn((1, 3, 448, 448), dtype=_float_dtype(dtype_str), device=device)
+            h_p, w_p = _factor_even_hw(size)
+            x = torch.randn((1, 3, h_p * 14, w_p * 14), dtype=_float_dtype(dtype_str), device=device)
             w = torch.randn((1024, 3, 14, 14), dtype=_float_dtype(dtype_str), device=device)
             return lambda: F.conv2d(x, w, stride=14)
         if op_kind == "pixel_shuffle":
-            x = torch.randn((1, 32, 32, 1024), dtype=_float_dtype(dtype_str), device=device)
-            return lambda: x.view(1, 16, 2, 16, 2, 1024).permute(0, 1, 3, 2, 4, 5).contiguous()
+            h, w = _factor_even_hw(size)
+            x = torch.randn((1, h, w, 1024), dtype=_float_dtype(dtype_str), device=device)
+            return lambda: x.view(1, h // 2, 2, w // 2, 2, 1024).permute(0, 1, 3, 2, 4, 5).contiguous()
         if op_kind == "patch_merge":
-            x = torch.randn((1, 1024, 1024), dtype=_float_dtype(dtype_str), device=device)
+            x = torch.randn((1, size, 1024), dtype=_float_dtype(dtype_str), device=device)
             w1 = torch.randn((4096, 1024), dtype=x.dtype, device=device)
             w2 = torch.randn((1024, 4096), dtype=x.dtype, device=device)
             return lambda: F.linear(F.gelu(F.linear(F.layer_norm(x, (1024,)), w1)), w2)
         if op_kind == "moe_topk":
-            x = torch.randn((128, 256), dtype=torch.float32, device=device)
+            x = torch.randn((M, 256), dtype=torch.float32, device=device)
             return lambda: torch_npu.npu_moe_gating_top_k(x, k=8)
         if op_kind == "moe_permute":
-            tokens = torch.randn((128, 5120), dtype=_float_dtype(dtype_str), device=device)
-            indices = torch.randint(0, 256, (128, 8), dtype=torch.int32, device=device)
+            tokens = torch.randn((M, 5120), dtype=_float_dtype(dtype_str), device=device)
+            indices = torch.randint(0, 256, (M, 8), dtype=torch.int32, device=device)
             return lambda: torch_npu.npu_moe_token_permute(tokens, indices)
         if op_kind == "moe_unpermute":
-            permuted = torch.randn((1024, 5120), dtype=_float_dtype(dtype_str), device=device)
-            sorted_idx = torch.randperm(1024, dtype=torch.int32, device=device)
-            probs = torch.softmax(torch.randn((128, 8), dtype=torch.float32, device=device), dim=-1).to(permuted.dtype)
+            permuted = torch.randn((M * 8, 5120), dtype=_float_dtype(dtype_str), device=device)
+            sorted_idx = torch.randperm(M * 8, dtype=torch.int32, device=device)
+            probs = torch.softmax(torch.randn((M, 8), dtype=torch.float32, device=device), dim=-1).to(permuted.dtype)
             return lambda: torch_npu.npu_moe_token_unpermute(permuted, sorted_idx, probs)
         raise ValueError(op_kind)
     return build
@@ -736,7 +772,7 @@ def make_memory_builder(op_kind: str, dtype_str: str):
 # 4. Comm（多卡 HCCL，需 torchrun 拉起）
 # ==============================================================================
 
-def make_comm_builder(op_kind: str, dtype_str: str):
+def make_comm_builder(op_kind: str, dtype_str: str, M: int = 128):
     def build(device: torch.device):
         import torch.distributed as dist
         if not dist.is_initialized() or dist.get_world_size() < 2:
@@ -744,22 +780,22 @@ def make_comm_builder(op_kind: str, dtype_str: str):
         world = dist.get_world_size()
         dt = _float_dtype(dtype_str) if dtype_str in ("BF16", "FP16") else torch.int8
         if op_kind == "all_reduce":
-            x = torch.ones((128, 5120), dtype=dt, device=device)
+            x = torch.ones((M, 5120), dtype=dt, device=device)
             return lambda: dist.all_reduce(x)
         if op_kind == "all_gather":
-            x = torch.ones((128, 5120), dtype=dt, device=device)
-            out = torch.empty((128 * world, 5120), dtype=dt, device=device)
+            x = torch.ones((M, 5120), dtype=dt, device=device)
+            out = torch.empty((M * world, 5120), dtype=dt, device=device)
             return lambda: dist.all_gather_into_tensor(out, x)
         if op_kind == "reduce_scatter":
-            x = torch.ones((128 * world, 5120), dtype=dt, device=device)
-            out = torch.empty((128, 5120), dtype=dt, device=device)
+            x = torch.ones((M * world, 5120), dtype=dt, device=device)
+            out = torch.empty((M, 5120), dtype=dt, device=device)
             return lambda: dist.reduce_scatter_tensor(out, x)
         if op_kind == "all_to_all":
-            x = torch.ones((128 * 8, 5120), dtype=dt, device=device)
+            x = torch.ones((M * 8, 5120), dtype=dt, device=device)
             out = torch.empty_like(x)
             return lambda: dist.all_to_all_single(out, x)
         if op_kind == "p2p":
-            x = torch.ones((128, 5120), dtype=dt, device=device)
+            x = torch.ones((M, 5120), dtype=dt, device=device)
             rank = dist.get_rank()
             peer = 1 - rank if rank < 2 else rank
             if rank == 0:
@@ -795,14 +831,66 @@ def make_deepselect_builder(M: int, V: int, topk: int):
     return build
 
 
+def make_flashmla_varlen_builder(S: int, H: int, D_qk: int, D_v: int):
+    def build(device: torch.device):
+        fm = _import_optional("flash_mla")
+        fn = _require_attr(fm, "flash_attn_varlen_func")
+        q = torch.randn((S, H, D_qk), dtype=torch.bfloat16, device=device)
+        k = torch.randn((S, H, D_qk), dtype=torch.bfloat16, device=device)
+        v = torch.randn((S, H, D_v), dtype=torch.bfloat16, device=device)
+        cu = torch.tensor([0, S], dtype=torch.int32, device=device)
+        return lambda: fn(q, k, v, cu, cu, S, S, softmax_scale=1.0 / math.sqrt(D_qk), causal=True)
+    return build
+
+
+def make_flashmla_sparse_prefill_builder(Sq: int, Skv: int, Hq: int, D: int, topk: int):
+    def build(device: torch.device):
+        fm = _import_optional("flash_mla")
+        fn = _require_attr(fm, "flash_mla_sparse_fwd")
+        q = torch.randn((Sq, Hq, D), dtype=torch.bfloat16, device=device)
+        kv = torch.randn((Skv, 1, D), dtype=torch.bfloat16, device=device)
+        idx = torch.randint(0, Skv, (Sq, 1, topk), dtype=torch.int32, device=device)
+        return lambda: fn(q, kv, idx, sm_scale=D ** -0.5)
+    return build
+
+
+def make_flashmla_sparse_decode_builder(B: int, Sq: int, Skv: int, Hq: int, D: int, topk: int, block_size: int = 64):
+    def build(device: torch.device):
+        fm = _import_optional("flash_mla")
+        fn = _require_attr(fm, "flash_mla_with_kvcache")
+        get_meta = _require_attr(fm, "get_mla_metadata")
+        q = torch.randn((B, Sq, Hq, D), dtype=torch.bfloat16, device=device)
+        num_blocks = _cdiv(Skv, block_size)
+        # V41_FP8Sparse: 448 NoPE + 64 RoPE + 16 ue8m0 scale bytes = 528 bytes/token
+        k_cache = torch.randint(0, 255, (num_blocks, block_size, 1, 528), dtype=torch.uint8, device=device)
+        bt = torch.arange(num_blocks, dtype=torch.int32, device=device).unsqueeze(0).expand(B, -1).contiguous()
+        seqlens = torch.full((B,), Skv, dtype=torch.int32, device=device)
+        idx = torch.randint(0, Skv, (B, Sq, topk), dtype=torch.int32, device=device)
+        meta, _ = get_meta()
+        return lambda: fn(
+            q, k_cache, bt, seqlens, D, meta,
+            softmax_scale=D ** -0.5, causal=False, is_fp8_kvcache=True, indices=idx,
+        )
+    return build
+
+
 # ==============================================================================
-# 注册全部测试用例（对齐《昇腾算子全集_重构版.xlsx》）
+# 注册全部测试用例（对齐《昇腾算子全集_Shape拓展采集表.xlsx》）
 # ==============================================================================
 
-def build_case_registry() -> List[BenchCase]:
+M_STD_SWEEP = (128, 256, 512, 1024, 2048, 4096, 8192)
+S_ATTN_SWEEP = (512, 1024, 2048, 4096, 8192, 16384)
+S_VIT_SWEEP = (256, 576, 1024, 2048, 4096)
+S_AUDIO_SWEEP = (500, 1000, 1500, 3000)
+
+
+def build_case_registry(single_shape: bool = False) -> List[BenchCase]:
     cases: List[BenchCase] = []
 
-    # --- 1. GEMM (多精度 Linear) ---
+    def _pick(sweep_vals: Tuple[int, ...], single_val: int) -> Tuple[int, ...]:
+        return (single_val,) if single_shape else sweep_vals
+
+    # --- 1. GEMM (多数据类型 Linear) ---
     multi_linear = [
         ("GEMM", "QKV 投影", 128, 5120, 5120),
         ("GEMM", "Attention 输出投影", 128, 5120, 5120),
@@ -817,128 +905,168 @@ def build_case_registry() -> List[BenchCase]:
         ("新模型", "LatentMoE 下投影", 128, 1536, 7168),
         ("新模型", "LatentMoE 上投影", 128, 7168, 1536),
     ]
-    for cat, op, M, N, K in multi_linear:
+    for cat, op, m0, N, K in multi_linear:
         for dt in ("BF16", "FP16", "W8A8", "MXFP8", "W4A8", "MXFP4", "W4A4"):
             api = (
                 "torch.nn.functional.linear" if dt in ("BF16", "FP16")
                 else "torch_npu.npu_grouped_matmul" if dt == "W4A8"
                 else "torch_npu.npu_quant_matmul"
             )
-            cases.append(BenchCase(cat, op, dt, api, f"{M}x{N}x{K}", make_linear_builder(M, N, K, dt)))
+            for M in _pick(M_STD_SWEEP, m0):
+                cases.append(BenchCase(cat, op, dt, api, f"{M}x{N}x{K}", make_linear_builder(M, N, K, dt)))
 
     # 浮点单测 GEMM / Conv
     float_gemms = [
-        ("GEMM", "ViT MLP", 1024, 4096, 1024),
-        ("GEMM", "Vision-Language Projector", 1024, 5120, 1024),
-        ("GEMM", "Audio-Language Projector", 1500, 5120, 1024),
-        ("GEMM", "Rerank Head", 128, 1, 5120),
-        ("GEMM", "分类 / 奖励头", 128, 2, 5120),
-        ("MoE", "MoE 路由打分", 128, 256, 5120),
+        ("GEMM", "ViT MLP", S_VIT_SWEEP, 1024, 4096, 1024),
+        ("GEMM", "Vision-Language Projector", S_VIT_SWEEP, 1024, 5120, 1024),
+        ("GEMM", "Audio-Language Projector", S_AUDIO_SWEEP, 1500, 5120, 1024),
+        ("GEMM", "Rerank Head", (16, 64, 128, 512, 2048), 128, 1, 5120),
+        ("GEMM", "分类 / 奖励头", (16, 64, 128, 512, 2048), 128, 2, 5120),
+        ("MoE", "MoE 路由打分", M_STD_SWEEP, 128, 256, 5120),
     ]
-    for cat, op, M, N, K in float_gemms:
+    for cat, op, m_sweep, m0, N, K in float_gemms:
         for dt in ("BF16", "FP16"):
-            cases.append(BenchCase(cat, op, dt, "torch.nn.functional.linear", f"{M}x{N}x{K}", make_linear_builder(M, N, K, dt)))
+            for M in _pick(m_sweep, m0):
+                cases.append(BenchCase(cat, op, dt, "torch.nn.functional.linear", f"{M}x{N}x{K}", make_linear_builder(M, N, K, dt)))
 
     for dt in ("BF16", "FP16"):
-        cases.append(BenchCase("GEMM", "ViT Patch Embedding", dt, "torch.nn.functional.conv2d", "1x3x448x448 -> 1024", make_memory_builder("conv2d_patch", dt)))
+        for M in _pick(S_VIT_SWEEP, 1024):
+            cases.append(BenchCase("GEMM", "ViT Patch Embedding", dt, "torch.nn.functional.conv2d", f"{M}x1024x588 (patch)", make_memory_builder("conv2d_patch", dt, M)))
 
     # --- 2. MoE GroupedMatmul ---
-    for op, M, N, K in [("MoE 专家 gate/up", 128, 4608, 5120), ("MoE 专家 down", 128, 5120, 4608)]:
+    for op, m0, N, K in [("MoE 专家 gate/up", 128, 4608, 5120), ("MoE 专家 down", 128, 5120, 4608)]:
         for dt in ("BF16", "FP16", "W8A8"):
-            cases.append(BenchCase("MoE", op, dt, "torch_npu.npu_grouped_matmul", f"{M}x{N}x{K} (E=4)", make_moe_gmm_builder(M, N, K, 4, dt)))
+            for M in _pick(M_STD_SWEEP, m0):
+                cases.append(BenchCase("MoE", op, dt, "torch_npu.npu_grouped_matmul", f"{M}x{N}x{K} (E=4)", make_moe_gmm_builder(M, N, K, 4, dt)))
 
     # --- 3. Attention ---
     for dt in ("BF16", "FP16"):
-        cases.append(BenchCase("Attention", "FlashAttention (GQA)", dt, "torch_npu.npu_fused_infer_attention_score", "S4096xH32xKV8xD128", make_fia_builder(4096, 4096, 32, 8, 128, 128, dt)))
-        cases.append(BenchCase("Attention", "Multi-Head Attention", dt, "torch_npu.npu_fused_infer_attention_score", "S4096xH16xD64", make_fia_builder(4096, 4096, 16, 16, 64, 64, dt)))
-        cases.append(BenchCase("Attention", "MLA 注意力", dt, "torch_npu.npu_fused_infer_attention_score", "S4096xH32xqk192+v128", make_fia_builder(4096, 4096, 32, 32, 192, 128, dt)))
-        cases.append(BenchCase("Attention", "Sliding Window Attention", dt, "torch_npu.npu_fused_infer_attention_score", "S4096xH32xD128 (W=4096)", make_fia_builder(4096, 4096, 32, 8, 128, 128, dt, sliding_window=4096)))
-        cases.append(BenchCase("Attention", "Cross Attention", dt, "torch_npu.npu_fused_infer_attention_score", "Sq1500xSkv1500xH16xD64", make_fia_builder(1500, 1500, 16, 16, 64, 64, dt)))
-        cases.append(BenchCase("Attention", "ViT 自注意力", dt, "torch_npu.npu_fused_infer_attention_score", "S1024xH16xD64", make_fia_builder(1024, 1024, 16, 16, 64, 64, dt)))
-        cases.append(BenchCase("新模型", "MoonViT 视觉自注意力", dt, "torch_npu.npu_fused_infer_attention_score", "S1024xH16xD64", make_fia_builder(1024, 1024, 16, 16, 64, 64, dt)))
-        cases.append(BenchCase("Attention", "音频编码器自注意力", dt, "torch_npu.npu_fusion_attention", "S1500xH16xD64", make_audio_fa_builder(1500, 16, 64, dt)))
-        cases.append(BenchCase("Attention", "Lightning Indexer", dt, "torch_npu.npu_lightning_indexer", "S4096xH32xD128 (top-512)", make_lightning_indexer_builder(4096, 32, 128, 512, dt)))
-        cases.append(BenchCase("新模型", "Kimi Gated MLA", dt, "torch_npu.npu_fused_infer_attention_score", "S4096xH96xqk192+v128", make_fia_builder(4096, 4096, 96, 96, 192, 128, dt)))
-        cases.append(BenchCase("Vector", "Attention Sink", dt, "torch_npu.npu_fused_infer_attention_score_v2", "S128xH32xD128 (sink)", make_fia_builder(128, 128, 32, 8, 128, 128, dt, use_sink=True)))
+        for S in _pick(S_ATTN_SWEEP, 4096):
+            cases.append(BenchCase("Attention", "FlashAttention (GQA)", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH32xKV8xD128", make_fia_builder(S, S, 32, 8, 128, 128, dt)))
+        for S in _pick(S_ATTN_SWEEP, 4096):
+            cases.append(BenchCase("Attention", "Multi-Head Attention", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH16xD64", make_fia_builder(S, S, 16, 16, 64, 64, dt)))
+        for S in _pick(S_ATTN_SWEEP, 4096):
+            cases.append(BenchCase("Attention", "MLA 注意力", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH32xqk192+v128", make_fia_builder(S, S, 32, 32, 192, 128, dt)))
+        for S in _pick(S_ATTN_SWEEP, 4096):
+            cases.append(BenchCase("Attention", "Sliding Window Attention", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH32xD128 (W=4096)", make_fia_builder(S, S, 32, 8, 128, 128, dt, sliding_window=4096)))
+        for S in _pick(S_AUDIO_SWEEP, 1500):
+            cases.append(BenchCase("Attention", "Cross Attention", dt, "torch_npu.npu_fused_infer_attention_score", f"Sq{S}xSkv{S}xH16xD64", make_fia_builder(S, S, 16, 16, 64, 64, dt)))
+        for S in _pick(S_VIT_SWEEP, 1024):
+            cases.append(BenchCase("Attention", "ViT 自注意力", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH16xD64", make_fia_builder(S, S, 16, 16, 64, 64, dt)))
+        for S in _pick(S_VIT_SWEEP, 1024):
+            cases.append(BenchCase("新模型", "MoonViT 视觉自注意力", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH16xD64", make_fia_builder(S, S, 16, 16, 64, 64, dt)))
+        for S in _pick(S_AUDIO_SWEEP, 1500):
+            cases.append(BenchCase("Attention", "音频编码器自注意力", dt, "torch_npu.npu_fusion_attention", f"S{S}xH16xD64", make_audio_fa_builder(S, 16, 64, dt)))
+        for S in _pick(S_ATTN_SWEEP, 4096):
+            cases.append(BenchCase("Attention", "Lightning Indexer", dt, "torch_npu.npu_lightning_indexer", f"S{S}xH32xD128 (top-512)", make_lightning_indexer_builder(S, 32, 128, 512, dt)))
+        for S in _pick(S_ATTN_SWEEP, 4096):
+            cases.append(BenchCase("新模型", "Kimi Gated MLA", dt, "torch_npu.npu_fused_infer_attention_score", f"S{S}xH96xqk192+v128", make_fia_builder(S, S, 96, 96, 192, 128, dt)))
+        for S in _pick(M_STD_SWEEP, 128):
+            cases.append(BenchCase("Vector", "Attention Sink", dt, "torch_npu.npu_fused_infer_attention_score_v2", f"S{S}xH32xD128 (sink)", make_fia_builder(S, S, 32, 8, 128, 128, dt, use_sink=True)))
 
-    cases.append(BenchCase("Attention", "DSA 稀疏注意力", "BF16", "torch.ops._C_ascend.npu_sparse_flash_attention", "S4096xH32xD512 (top-512)", make_dsa_sparse_builder(4096, 32, 512, 512, "BF16")))
-    cases.append(BenchCase("新模型", "Kimi Gated DSA", "BF16", "torch.ops._C_ascend.npu_sparse_flash_attention", "S4096xH96xD128 (top-512)", make_dsa_sparse_builder(4096, 96, 128, 512, "BF16")))
-    cases.append(BenchCase("Attention", "KDA 线性注意力", "BF16", "fla_npu.ops.ascendc.chunk_kda_fwd", "S4096xH8xD128", make_kda_builder(4096, 8, 128, "BF16")))
-    cases.append(BenchCase("新模型", "Qwen GatedDeltaNet", "BF16", "torch_npu.npu_chunk_gated_delta_rule", "S4096xH32xD128", make_gated_deltanet_builder(4096, 32, 128, "BF16")))
+    for S in _pick(S_ATTN_SWEEP, 4096):
+        cases.append(BenchCase("Attention", "DSA 稀疏注意力", "BF16", "torch_npu.npu_sparse_flash_attention", f"S{S}xH32xD512 (top-512)", make_dsa_sparse_builder(S, 32, 512, 512, "BF16")))
+    for S in _pick(S_ATTN_SWEEP, 4096):
+        cases.append(BenchCase("新模型", "Kimi Gated DSA", "BF16", "torch_npu.npu_sparse_flash_attention", f"S{S}xH96(pad128)xD512 (top-512)", make_dsa_sparse_builder(S, 96, 512, 512, "BF16")))
+    for S in _pick(S_ATTN_SWEEP, 4096):
+        cases.append(BenchCase("Attention", "KDA 线性注意力", "BF16", "fla_npu.ops.ascendc.chunk_kda_fwd", f"S{S}xH8xD128", make_kda_builder(S, 8, 128, "BF16")))
+    for S in _pick(S_ATTN_SWEEP, 4096):
+        cases.append(BenchCase("新模型", "Qwen GatedDeltaNet", "BF16", "fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd", f"S{S}xH32xD128", make_gated_deltanet_builder(S, 32, 128, "BF16")))
 
     # --- 4. Vector ---
     vec_ops = [
-        ("AddRMSNorm", "torch_npu.npu_add_rms_norm", "128x5120", "add_rms_norm"),
-        ("Residual Add", "torch.add", "128x5120", "residual_add"),
-        ("RMSNorm（非融合）", "torch_npu.npu_rms_norm", "128x5120", "rms_norm"),
-        ("Q/K per-head Norm", "torch_npu.npu_rms_norm", "128x8192", "qk_norm"),
-        ("LayerNorm", "torch.nn.functional.layer_norm", "128x5120", "layer_norm"),
-        ("SwiGLU 激活", "torch_npu.npu_swiglu", "128x13824", "swiglu"),
-        ("GeGLU 激活", "torch_npu.npu_geglu", "128x13824", "geglu"),
-        ("GELU 激活", "torch.nn.functional.gelu", "128x13824", "gelu"),
-        ("RoPE 旋转位置编码", "torch_npu.npu_mrope", "128x5120", "rope"),
-        ("Partial RoPE", "torch_npu.npu_rotary_mul", "128x64", "partial_rope"),
-        ("mRoPE 多模态位置编码", "torch_npu.npu_mrope", "128x5120", "rope"),
-        ("YaRN RoPE", "torch_npu.npu_mrope", "128x5120", "rope"),
-        ("Softmax", "torch.nn.functional.softmax", "128x32x4096", "softmax"),
-        ("Logit Softcap", "torch.div + torch.tanh + torch.mul", "128x129280", "logit_softcap"),
-        ("ALiBi 位置偏置", "cumsum + sub + mul", "1x32x4096", "alibi"),
-        ("Embedding Pooling", "sum + div", "128x5120", "embedding_pooling"),
-        ("音频 Mel 前端", "torch.stft + abs + pow + matmul + log10", "1x80x3000", "audio_mel"),
+        ("AddRMSNorm", "torch_npu.npu_add_rms_norm", "{n}x5120", "add_rms_norm", M_STD_SWEEP, 128),
+        ("Residual Add", "torch.add", "{n}x5120", "residual_add", M_STD_SWEEP, 128),
+        ("RMSNorm（非融合）", "torch_npu.npu_rms_norm", "{n}x5120", "rms_norm", M_STD_SWEEP, 128),
+        ("Q/K per-head Norm", "torch_npu.npu_rms_norm", "{n}x8192", "qk_norm", M_STD_SWEEP, 128),
+        ("LayerNorm", "torch.nn.functional.layer_norm", "{n}x5120", "layer_norm", M_STD_SWEEP, 128),
+        ("SwiGLU 激活", "torch_npu.npu_swiglu", "{n}x13824", "swiglu", M_STD_SWEEP, 128),
+        ("GeGLU 激活", "torch_npu.npu_geglu", "{n}x13824", "geglu", M_STD_SWEEP, 128),
+        ("GELU 激活", "torch.nn.functional.gelu", "{n}x13824", "gelu", M_STD_SWEEP, 128),
+        ("RoPE 旋转位置编码", "torch_npu.npu_mrope", "{n}x5120", "rope", M_STD_SWEEP, 128),
+        ("Partial RoPE", "torch_npu.npu_rotary_mul", "{n}x64", "partial_rope", M_STD_SWEEP, 128),
+        ("mRoPE 多模态位置编码", "torch_npu.npu_mrope", "{n}x5120", "rope", M_STD_SWEEP, 128),
+        ("YaRN RoPE", "torch_npu.npu_mrope", "{n}x5120", "rope", M_STD_SWEEP, 128),
+        ("Softmax", "torch.nn.functional.softmax", "128x32x{n}", "softmax", (512, 1024, 2048, 4096, 8192), 4096),
+        ("Logit Softcap", "torch.div + torch.tanh + torch.mul", "{n}x129280", "logit_softcap", M_STD_SWEEP, 128),
+        ("ALiBi 位置偏置", "cumsum + sub + mul", "1x32x{n}", "alibi", (512, 1024, 2048, 4096, 8192), 4096),
+        ("Embedding Pooling", "sum + div", "{n}x5120", "embedding_pooling", M_STD_SWEEP, 128),
+        ("音频 Mel 前端", "torch.stft + abs + pow + matmul + log10", "1x80x{n}", "audio_mel", S_AUDIO_SWEEP, 3000),
     ]
-    for op, api, shp, kind in vec_ops:
+    for op, api, shp_tpl, kind, sweep, n0 in vec_ops:
         for dt in ("BF16", "FP16"):
-            cases.append(BenchCase("Vector", op, dt, api, shp, make_vector_builder(kind, dt)))
+            for n in _pick(sweep, n0):
+                cases.append(BenchCase("Vector", op, dt, api, shp_tpl.format(n=n), make_vector_builder(kind, dt, n)))
 
     # --- 5. Quant ---
     for dt in ("W8A8", "MXFP8", "W4A8", "MXFP4", "W4A4"):
         api = "torch_npu.npu_dynamic_mx_quant" if dt in ("MXFP8", "MXFP4") else "torch_npu.npu_dynamic_quant"
-        cases.append(BenchCase("Quant", "激活量化", dt, api, "128x5120", make_quant_builder("act_quant", dt)))
-        cases.append(BenchCase("Quant", "权重量化/反量化", dt, "torch_npu.npu_anti_quant", "128x5120", make_quant_builder("anti_quant", dt)))
+        for M in _pick(M_STD_SWEEP, 128):
+            cases.append(BenchCase("Quant", "激活量化", dt, api, f"{M}x5120", make_quant_builder("act_quant", dt, M)))
+        for M in _pick(M_STD_SWEEP, 128):
+            cases.append(BenchCase("Quant", "权重量化/反量化", dt, "torch_npu.npu_anti_quant", f"{M}x5120", make_quant_builder("anti_quant", dt, M)))
 
     for dt in ("W8A8", "MXFP8"):
         api = "torch_npu.npu_dynamic_mx_quant" if dt == "MXFP8" else "torch_npu.npu_quantize"
-        cases.append(BenchCase("Memory", "KV Cache 量化", dt, api, "128x2048 (K+V)", make_quant_builder("kv_quant", dt)))
+        for M in _pick(M_STD_SWEEP, 128):
+            cases.append(BenchCase("Memory", "KV Cache 量化", dt, api, f"{M}x2048 (K+V)", make_quant_builder("kv_quant", dt, M)))
 
     # --- 6. Memory ---
     mem_ops = [
-        ("Token Embedding", "torch.nn.functional.embedding", "128x5120", "token_embedding", ("BF16", "FP16")),
-        ("可学习位置编码", "torch.nn.functional.embedding", "128x5120", "learned_pos", ("BF16", "FP16")),
-        ("纯拷贝", "torch.Tensor.copy_", "128x5120", "copy", ("BF16", "FP16", "W8A8")),
-        ("KV Cache 写入", "torch_npu.npu_scatter_pa_kv_cache", "128x8x128 (K/V)", "kv_write", ("BF16", "FP16", "W8A8")),
-        ("Paged KV Gather", "torch_npu.npu_gather_pa_kv_cache", "S4096x8x128", "kv_gather", ("BF16", "FP16", "W8A8")),
-        ("KV Cache 读取（decode）", "torch_npu._npu_paged_attention", "S4096x2048", "kv_read_paged", ("BF16", "FP16")),
-        ("短卷积 Conv1d", "torch.nn.functional.conv1d", "1x2048x4096 (k=4)", "conv1d", ("BF16", "FP16")),
-        ("Pixel Shuffle / 视觉下采样", "view + permute + contiguous", "1x1024x1024", "pixel_shuffle", ("BF16", "FP16")),
-        ("Patch Merge", "layer_norm + linear + gelu", "1x1024x1024", "patch_merge", ("BF16", "FP16")),
-        ("MoE Top-K 路由", "torch_npu.npu_moe_gating_top_k", "128x256 (top8)", "moe_topk", ("BF16", "FP16")),
-        ("MoE Token Permute", "torch_npu.npu_moe_token_permute", "128x5120", "moe_permute", ("BF16", "FP16")),
-        ("MoE Token Unpermute", "torch_npu.npu_moe_token_unpermute", "128x5120", "moe_unpermute", ("BF16", "FP16")),
+        ("Token Embedding", "torch.nn.functional.embedding", "{n}x5120", "token_embedding", ("BF16", "FP16"), M_STD_SWEEP, 128),
+        ("可学习位置编码", "torch.nn.functional.embedding", "{n}x5120", "learned_pos", ("BF16", "FP16"), M_STD_SWEEP, 128),
+        ("纯拷贝", "torch.Tensor.copy_", "{n}x5120", "copy", ("BF16", "FP16", "W8A8"), M_STD_SWEEP, 128),
+        ("KV Cache 写入", "torch_npu.npu_scatter_pa_kv_cache", "{n}x8x128 (K/V)", "kv_write", ("BF16", "FP16", "W8A8"), M_STD_SWEEP, 128),
+        ("Paged KV Gather", "torch_npu.npu_gather_pa_kv_cache", "S{n}x8x128", "kv_gather", ("BF16", "FP16", "W8A8"), S_ATTN_SWEEP, 4096),
+        ("KV Cache 读取（decode）", "torch_npu._npu_paged_attention", "S{n}x2048", "kv_read_paged", ("BF16", "FP16"), S_ATTN_SWEEP, 4096),
+        ("短卷积 Conv1d", "torch.nn.functional.conv1d", "1x2048x{n} (k=4)", "conv1d", ("BF16", "FP16"), S_ATTN_SWEEP, 4096),
+        ("Pixel Shuffle / 视觉下采样", "view + permute + contiguous", "1x{n}x1024", "pixel_shuffle", ("BF16", "FP16"), S_VIT_SWEEP, 1024),
+        ("Patch Merge", "layer_norm + linear + gelu", "1x{n}x1024", "patch_merge", ("BF16", "FP16"), S_VIT_SWEEP, 1024),
+        ("MoE Top-K 路由", "torch_npu.npu_moe_gating_top_k", "{n}x256 (top8)", "moe_topk", ("BF16", "FP16"), M_STD_SWEEP, 128),
+        ("MoE Token Permute", "torch_npu.npu_moe_token_permute", "{n}x5120", "moe_permute", ("BF16", "FP16"), M_STD_SWEEP, 128),
+        ("MoE Token Unpermute", "torch_npu.npu_moe_token_unpermute", "{n}x5120", "moe_unpermute", ("BF16", "FP16"), M_STD_SWEEP, 128),
     ]
-    for op, api, shp, kind, dts in mem_ops:
+    for op, api, shp_tpl, kind, dts, sweep, n0 in mem_ops:
         for dt in dts:
-            cases.append(BenchCase("Memory", op, dt, api, shp, make_memory_builder(kind, dt)))
+            for n in _pick(sweep, n0):
+                cases.append(BenchCase("Memory", op, dt, api, shp_tpl.format(n=n), make_memory_builder(kind, dt, n)))
 
     # --- 7. Comm ---
     comm_ops = [
-        ("AllReduce（TP）", "torch.distributed.all_reduce", "128x5120", "all_reduce"),
-        ("AllGather（TP/CP）", "torch.distributed.all_gather_into_tensor", "128x5120", "all_gather"),
-        ("ReduceScatter（TP）", "torch.distributed.reduce_scatter_tensor", "128x5120", "reduce_scatter"),
-        ("All2All Dispatch（EP）", "torch.distributed.all_to_all_single", "128x8x5120", "all_to_all"),
-        ("P2P Send/Recv（PP）", "torch.distributed.send / recv", "128x5120", "p2p"),
+        ("AllReduce（TP）", "torch.distributed.all_reduce", "{n}x5120", "all_reduce"),
+        ("AllGather（TP/CP）", "torch.distributed.all_gather_into_tensor", "{n}x5120", "all_gather"),
+        ("ReduceScatter（TP）", "torch.distributed.reduce_scatter_tensor", "{n}x5120", "reduce_scatter"),
+        ("All2All Dispatch（EP）", "torch.distributed.all_to_all_single", "{n}x8x5120", "all_to_all"),
+        ("P2P Send/Recv（PP）", "torch.distributed.send / recv", "{n}x5120", "p2p"),
     ]
-    for op, api, shp, kind in comm_ops:
+    for op, api, shp_tpl, kind in comm_ops:
         for dt in ("BF16", "FP16", "W8A8"):
-            cases.append(BenchCase("Comm", op, dt, api, shp, make_comm_builder(kind, dt)))
+            for M in _pick(M_STD_SWEEP, 128):
+                cases.append(BenchCase("Comm", op, dt, api, shp_tpl.format(n=M), make_comm_builder(kind, dt, M)))
 
     # --- 8. DeepInfer & 依赖库 (可选第三方库) ---
-    cases.append(BenchCase("DeepInfer", "V4.1 Q 上投影", "BF16", "deep_gemm.bf16_gemm_nt", "128x32768x1280", make_deepgemm_bf16_builder(128, 32768, 1280)))
-    cases.append(BenchCase("DeepInfer", "V4.1 KV 下投影", "BF16", "deep_gemm.bf16_gemm_nt", "128x576x5120", make_deepgemm_bf16_builder(128, 576, 5120)))
-    cases.append(BenchCase("DeepInfer", "V4.1 Attention 输出投影", "BF16", "deep_gemm.bf16_gemm_nt", "128x5120x1024", make_deepgemm_bf16_builder(128, 5120, 1024)))
-    cases.append(BenchCase("依赖库", "DeepGEMM BF16 大 GEMM", "BF16", "deep_gemm.bf16_gemm_nt", "4096x7168x16384", make_deepgemm_bf16_builder(4096, 7168, 16384)))
-    cases.append(BenchCase("依赖库", "DeepSelect TopK（Indexer）", "BF16", "deep_select.topk", "4096x8192 (top-512)", make_deepselect_builder(4096, 8192, 512)))
-    cases.append(BenchCase("依赖库", "DeepSelect TopK（B=1）", "BF16", "deep_select.topk", "1x8192 (top-512)", make_deepselect_builder(1, 8192, 512)))
-    cases.append(BenchCase("依赖库", "DeepSelect TopK（Sampler）", "BF16", "deep_select.topk", "128x129280 (top-512)", make_deepselect_builder(128, 129280, 512)))
+    for M in _pick(M_STD_SWEEP, 128):
+        cases.append(BenchCase("DeepInfer", "V4.1 Q 上投影", "BF16", "deep_gemm.bf16_gemm_nt", f"{M}x32768x1280", make_deepgemm_bf16_builder(M, 32768, 1280)))
+    for M in _pick(M_STD_SWEEP, 128):
+        cases.append(BenchCase("DeepInfer", "V4.1 KV 下投影", "BF16", "deep_gemm.bf16_gemm_nt", f"{M}x576x5120", make_deepgemm_bf16_builder(M, 576, 5120)))
+    for M in _pick(M_STD_SWEEP, 128):
+        cases.append(BenchCase("DeepInfer", "V4.1 Attention 输出投影", "BF16", "deep_gemm.bf16_gemm_nt", f"{M}x5120x1024", make_deepgemm_bf16_builder(M, 5120, 1024)))
+    for M in _pick((512, 1024, 2048, 4096, 8192), 4096):
+        cases.append(BenchCase("依赖库", "DeepGEMM BF16 大 GEMM", "BF16", "deep_gemm.bf16_gemm_nt", f"{M}x7168x16384", make_deepgemm_bf16_builder(M, 7168, 16384)))
+    for M in _pick((128, 512, 1024, 2048, 4096, 8192), 4096):
+        cases.append(BenchCase("依赖库", "DeepSelect TopK（Indexer）", "BF16", "deep_select.topk", f"{M}x8192 (top-512)", make_deepselect_builder(M, 8192, 512)))
+    for V in _pick((2048, 4096, 8192, 16384, 32768), 8192):
+        cases.append(BenchCase("依赖库", "DeepSelect TopK（B=1）", "BF16", "deep_select.topk", f"1x{V} (top-512)", make_deepselect_builder(1, V, 512)))
+    for M in _pick((1, 16, 64, 128, 512, 1024), 128):
+        cases.append(BenchCase("依赖库", "DeepSelect TopK（Sampler）", "BF16", "deep_select.topk", f"{M}x129280 (top-512)", make_deepselect_builder(M, 129280, 512)))
+    for S in _pick(S_ATTN_SWEEP, 4096):
+        cases.append(BenchCase("依赖库", "FlashMLA Dense Varlen", "BF16", "flash_mla.flash_attn_varlen_func", f"S{S}xH32xqk192+v128", make_flashmla_varlen_builder(S, 32, 192, 128)))
+    for Sq in _pick((512, 1024, 2048, 4096, 8192), 4096):
+        cases.append(BenchCase("依赖库", "FlashMLA 稀疏 Prefill（KV 8K）", "BF16", "flash_mla.flash_mla_sparse_fwd", f"Sq{Sq}xSkv8192xH64xD512 (top-512)", make_flashmla_sparse_prefill_builder(Sq, 8192, 64, 512, 512)))
+    for Sq in _pick((512, 1024, 2048, 4096, 8192), 4096):
+        cases.append(BenchCase("依赖库", "FlashMLA 稀疏 Prefill（KV 32K）", "BF16", "flash_mla.flash_mla_sparse_fwd", f"Sq{Sq}xSkv32768xH64xD512 (top-512)", make_flashmla_sparse_prefill_builder(Sq, 32768, 64, 512, 512)))
+    for Sq in _pick((1, 4, 16, 64, 128), 1):
+        cases.append(BenchCase("依赖库", "FlashMLA 稀疏 Decode", "BF16", "flash_mla.flash_mla_with_kvcache", f"B1xSq{Sq}xSkv1024xH64xD512 (top-128)", make_flashmla_sparse_decode_builder(1, Sq, 1024, 64, 512, 128)))
 
     return cases
 
@@ -1005,13 +1133,15 @@ def run_case_isolated(idx: int, args: argparse.Namespace) -> BenchResult:
         "--timer", args.timer,
         "--l2-flush-mb", str(args.l2_flush_mb),
     ]
+    if args.single_shape:
+        cmd.append("--single-shape")
     if args.save_prof_dir:
         cmd.extend(["--save-prof-dir", args.save_prof_dir])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith("SINGLE_RESULT_JSON:"):
             return BenchResult(**json.loads(line[len("SINGLE_RESULT_JSON:"):]))
-    case = build_case_registry()[idx]
+    case = build_case_registry(single_shape=args.single_shape)[idx]
     err_tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or [f"exit code {proc.returncode}"]
     return BenchResult(
         cat=case.cat, op=case.op, dtype=case.dtype, api=case.api, shape_desc=case.shape_desc,
@@ -1035,10 +1165,13 @@ def maybe_init_dist(device_str: str) -> Tuple[int, torch.device]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="昇腾算子全集 × 精度前端接口基准测试脚本")
+    parser = argparse.ArgumentParser(description="昇腾算子全集前端接口 & 多 Shape 扫描基准测试脚本")
     parser.add_argument("--cat", type=str, default="", help="按类别过滤，逗号分隔，如 GEMM,Attention")
     parser.add_argument("--op", type=str, default="", help="按算子名关键字过滤，逗号分隔，如 QKV,LM Head")
-    parser.add_argument("--dtype", type=str, default="", help="按精度过滤，逗号分隔，如 BF16,FP16,W8A8,MXFP8")
+    parser.add_argument("--dtype", type=str, default="", help="按数据类型过滤，逗号分隔，如 BF16,FP16,W8A8,MXFP8")
+    parser.add_argument("--shape", type=str, default="", help="按 Shape 关键字过滤，逗号分隔，如 128x,4096x,S4096")
+    parser.add_argument("--single-shape", action="store_true", help="仅跑每个算子的代表单 Shape（默认跑全量 Shape 扫描）")
+    parser.add_argument("--resume", action="store_true", help="断点续测：跳过 --out CSV 中已存在的 (cat, op, dtype, shape_desc)")
     parser.add_argument("--device", type=str, default="auto", help="设备，默认 auto（自动选 npu:0）")
     parser.add_argument("--warmup", type=int, default=5, help="预热次数（默认 5）")
     parser.add_argument("--iters", type=int, default=20, help="正式采样次数（默认 20）")
@@ -1047,12 +1180,13 @@ def main():
     parser.add_argument("--save-prof-dir", type=str, default="", help="保留每条用例的 profiler 原始导出目录（含 kernel_details.csv / trace_view.json），留空则自动清理临时目录")
     parser.add_argument("--isolate", action="store_true", help="每条用例独立子进程执行，防止 SIGSEGV 中断")
     parser.add_argument("--timeout", type=int, default=120, help="隔离模式单用例超时时间（秒）")
-    parser.add_argument("--out", type=str, default="results_ascend_bench.csv", help="输出 CSV 路径")
+    parser.add_argument("--out", type=str, default="results_ascend_shape_sweep.csv", help="输出 CSV 路径")
     parser.add_argument("--list", action="store_true", help="仅列出匹配的测试用例")
+    parser.add_argument("--indices", type=str, default="", help="仅运行指定下标的用例，逗号分隔，如 3,4,5")
     parser.add_argument("--single-index", type=int, default=-1, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    all_cases = build_case_registry()
+    all_cases = build_case_registry(single_shape=args.single_shape)
 
     # 子进程单用例模式
     if args.single_index >= 0:
@@ -1068,50 +1202,83 @@ def main():
     cats = {s.strip() for s in args.cat.split(",") if s.strip()}
     ops = [s.strip().lower() for s in args.op.split(",") if s.strip()]
     dtypes = {s.strip().upper() for s in args.dtype.split(",") if s.strip()}
+    shapes = [s.strip().lower() for s in args.shape.split(",") if s.strip()]
+    idx_filter = {int(s.strip()) for s in args.indices.split(",") if s.strip()}
 
     selected: List[Tuple[int, BenchCase]] = []
     for idx, c in enumerate(all_cases):
+        if idx_filter and idx not in idx_filter:
+            continue
         if cats and c.cat not in cats:
             continue
         if ops and not any(k in c.op.lower() for k in ops):
             continue
         if dtypes and c.dtype.upper() not in dtypes:
             continue
+        if shapes and not any(k in c.shape_desc.lower() for k in shapes):
+            continue
         selected.append((idx, c))
 
     if args.list:
-        print(f"共匹配 {len(selected)} / {len(all_cases)} 条用例：")
+        print(f"共匹配 {len(selected)} / {len(all_cases)} 条用例（{'单Shape' if args.single_shape else '全量Shape扫描'}）：")
         for idx, c in selected:
-            print(f"[{idx:03d}] {c.cat:10s} | {c.op:24s} | {c.dtype:6s} | {c.shape_desc:24s} | {c.api}")
+            print(f"[{idx:04d}] {c.cat:10s} | {c.op:26s} | {c.dtype:6s} | {c.shape_desc:32s} | {c.api}")
         return
 
     rank, device = maybe_init_dist(args.device)
     l2_buf = None if args.isolate else make_l2_flush_buf(args.l2_flush_mb, device)
-    if rank == 0:
-        print(f"Device: {device} | Cases: {len(selected)} | Timer: {args.timer} | Warmup: {args.warmup} | Iters: {args.iters} | L2Flush: {args.l2_flush_mb}MB | Isolate: {args.isolate}")
 
-    results: List[BenchResult] = []
-    for pos, (idx, case) in enumerate(selected, 1):
-        if args.isolate and case.cat != "Comm":
-            res = run_case_isolated(idx, args)
-        else:
-            res = run_single_case(case, device, args.warmup, args.iters, args.timer, l2_buf, args.save_prof_dir)
-        results.append(res)
-        if rank == 0:
-            t_str = f"{res.median_us:9.2f} us (p90={res.p90_us:.2f})" if res.median_us is not None else f"{res.status:12s} {res.error[:60]}"
-            print(f"[{pos:03d}/{len(selected):03d}] {res.cat:9s} | {res.op:22s} | {res.dtype:5s} | {t_str}")
+    # 断点续测：读取已有 CSV
+    done_keys = set()
+    existing_results: List[dict] = []
+    fieldnames = list(BenchResult.__dataclass_fields__.keys())
+    if rank == 0 and args.resume and os.path.exists(args.out):
+        with open(args.out, "r", encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                done_keys.add((row.get("cat", ""), row.get("op", ""), row.get("dtype", ""), row.get("shape_desc", "")))
+                existing_results.append(row)
+        print(f"断点续测：已加载 {len(done_keys)} 条已完成记录，将自动跳过。")
 
     if rank == 0:
-        with open(args.out, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=list(asdict(results[0]).keys()) if results else [])
-            if results:
-                writer.writeheader()
-                for r in results:
-                    writer.writerow(asdict(r))
+        print(f"Device: {device} | Cases: {len(selected)} | Mode: {'single-shape' if args.single_shape else 'shape-sweep'} | Timer: {args.timer} | Warmup: {args.warmup} | Iters: {args.iters} | L2Flush: {args.l2_flush_mb}MB | Isolate: {args.isolate}")
+
+    # 实时增量写入 CSV，防止中途中断丢数据
+    csv_file = None
+    csv_writer = None
+    if rank == 0:
+        write_header = not (args.resume and os.path.exists(args.out) and os.path.getsize(args.out) > 0)
+        csv_file = open(args.out, "a" if not write_header else "w", newline="", encoding="utf-8-sig")
+        csv_writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        if write_header:
+            csv_writer.writeheader()
+            csv_file.flush()
+
+    results: List[dict] = list(existing_results)
+    try:
+        for pos, (idx, case) in enumerate(selected, 1):
+            key = (case.cat, case.op, case.dtype, case.shape_desc)
+            if key in done_keys:
+                continue
+            if args.isolate and case.cat != "Comm":
+                res = run_case_isolated(idx, args)
+            else:
+                res = run_single_case(case, device, args.warmup, args.iters, args.timer, l2_buf, args.save_prof_dir)
+            row_dict = asdict(res)
+            results.append(row_dict)
+            if rank == 0 and csv_writer is not None:
+                csv_writer.writerow(row_dict)
+                csv_file.flush()
+                t_str = f"{res.median_us:9.2f} us (p90={res.p90_us:.2f}) [{res.aclnn_apis[:40]}]" if res.median_us is not None else f"{res.status:12s} {res.error[:60]}"
+                print(f"[{pos:04d}/{len(selected):04d}] {res.cat:9s} | {res.op:22s} | {res.dtype:5s} | {res.shape_desc:24s} | {t_str}")
+    finally:
+        if csv_file is not None:
+            csv_file.close()
+
+    if rank == 0:
         json_out = os.path.splitext(args.out)[0] + ".json"
         with open(json_out, "w", encoding="utf-8") as f:
-            json.dump([asdict(r) for r in results], f, ensure_ascii=False, indent=2)
-        ok_cnt = sum(1 for r in results if r.status == "OK")
+            json.dump(results, f, ensure_ascii=False, indent=2)
+        ok_cnt = sum(1 for r in results if r.get("status") == "OK")
         print(f"\n完成！OK={ok_cnt}/{len(results)} -> CSV: {args.out} | JSON: {json_out}")
 
 
