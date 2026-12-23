@@ -1,0 +1,6 @@
+﻿__pycache__/
+*.pyc
+a5_bench_output/
+smoke_a5_*/
+out_a5_*/
+
